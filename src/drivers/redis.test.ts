@@ -414,7 +414,6 @@ describe('RedisDriver, against a Redis that does not answer', () => {
     connect.mockImplementation(async () => {
       state.isOpen = true;
       state.isReady = true;
-      return client;
     });
 
     await expect(driver.has('foo')).resolves.toBe(true);
