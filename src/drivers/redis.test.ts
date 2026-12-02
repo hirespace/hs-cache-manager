@@ -388,6 +388,49 @@ describe('RedisDriver, against a Redis that does not answer', () => {
     expect(logged).toHaveBeenCalledWith('Cache could not quit the idle client', failure);
   });
 
+  /*
+   * HS-21900. node-redis marks the client closed (`isOpen` false) the moment `QUIT` is sent but stays
+   * `isReady` until the reply, and rejects any command sent in between with `ClientClosedError`. A
+   * call arriving in that window must wait for the quit and open a fresh connection, not use the
+   * closing one.
+   */
+  test('waits for an idle quit in flight, then opens again, rather than using the closing client', async () => {
+    const { ClientClosedError } = await import('redis');
+    const { client, driver, state, connect, exists } = await setup({ isOpen: true, isReady: true });
+    const quitDone: { resolve?: () => void } = {};
+    jest.spyOn(client, 'quit').mockImplementation(() => {
+      state.isOpen = false;
+      return new Promise<string>(resolve => {
+        quitDone.resolve = () => {
+          state.isReady = false;
+          resolve('OK');
+        };
+      });
+    });
+    exists.mockImplementation(async () => {
+      if (!state.isOpen) throw new ClientClosedError();
+      return 1;
+    });
+    connect.mockImplementation(async () => {
+      state.isOpen = true;
+      state.isReady = true;
+      return client;
+    });
+
+    await expect(driver.has('foo')).resolves.toBe(true);
+    jest.advanceTimersByTime(5_000);
+    expect(client.quit).toHaveBeenCalledTimes(1);
+
+    const outcome = driver.has('foo');
+    await settle();
+    expect(connect).not.toHaveBeenCalled();
+
+    quitDone.resolve?.();
+
+    await expect(outcome).resolves.toBe(true);
+    expect(connect).toHaveBeenCalledTimes(1);
+  });
+
   /* `get` runs `has` inside its own connect: two arms must leave one timer, not an orphan. */
   test('leaves a single idle timer after a nested read', async () => {
     const { client, driver } = await setup({ isOpen: true, isReady: true });
