@@ -182,7 +182,7 @@ export default class RedisDriver<Client extends ReturnType<typeof createClient>>
       // `quit` answers with a promise: a client closed under it rejects there rather than throwing,
       // and a rejection nothing handles ends the process under Node's default (HS-21900: it took
       // bookings.hirespace.com down twice on 2 Dec 2026).
-      const quitting = new Promise(resolve => resolve(this.store.quit()))
+      const quitting = new Promise(resolve => { resolve(this.store.quit()); })
         .catch((e: unknown) => {
           if (!(e instanceof ClientClosedError)) console.error('Cache could not quit the idle client', e);
         })
