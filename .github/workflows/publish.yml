@@ -1,0 +1,202 @@
+name: Publish hs-cache-manager
+
+# HS-21900: every release of @hirespace/hs-cache-manager is published here, from a ref someone dispatches, and
+# never from a laptop or the workbox. Copied from js-logic's publish.yml (HS-21622). Actions → "Publish
+# hs-cache-manager" → Run workflow (from main), or
+#   gh workflow run publish.yml --repo hirespace/hs-cache-manager --ref main -f ref=<tag|branch|sha> [-f version=X.Y.Z]
+#
+# The version is the `version` input when given, else the ref's package.json. A version already in the registry,
+# or a tag of that name, stops the run before the install.
+#
+# Three jobs, so the ref's own code (install, build, tests) never runs with a token that can publish:
+#   build   – packages: read; checks the version, installs, tests, lints, builds, packs the tarball.
+#   publish – packages: write; publishes that tarball, no checkout. A version below the highest (a backport)
+#             goes out under the `backport` dist-tag, so `latest` stays on the newest line.
+#   release – contents: write; the GitHub release at the ref's commit, and the Slack post. If only this job
+#             fails, re-run this job alone: a full re-run would refuse the now-published version.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Tag, branch or commit SHA to publish
+        required: true
+        type: string
+      version:
+        description: Version to publish (X.Y.Z). Empty = the version in the ref's package.json
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+# One publish at a time, and a queued one is never cancelled half-way.
+concurrency:
+  group: publish-hs-cache-manager
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      sha: ${{ steps.v.outputs.sha }}
+      latest: ${{ steps.v.outputs.latest }}
+    steps:
+      # The workflow file (and so these checks) comes from the branch it is dispatched on.
+      - name: Dispatched from main
+        if: ${{ github.ref != 'refs/heads/main' }}
+        run: |
+          echo "::error::Run this workflow from main (got $GITHUB_REF); pass the branch to publish as the ref input."
+          exit 1
+
+      # The checks run from main's copy of the script, whatever the ref holds.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: publisher
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: pkg
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: pkg/.nvmrc
+          registry-url: https://npm.pkg.github.com
+          scope: '@hirespace'
+
+      - name: Version check's own tests
+        run: node --test publisher/.github/scripts/publish-check.test.mjs
+
+      # Inputs reach the shell through env only, never ${{ }} inside the script.
+      - name: Pick and check the version
+        id: v
+        working-directory: pkg
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          SHA=$(git rev-parse HEAD)
+          if [ -n "$INPUT_VERSION" ]; then V="$INPUT_VERSION"; else V=$(node -p "require('./package.json').version"); fi
+          if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::Version '$V' is not X.Y.Z"; exit 1; fi
+          # Any API error stops the run (set -e); only an answer without the tag counts as free.
+          TAGS=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$V" --jq '.[].ref')
+          if grep -qx "refs/tags/$V" <<<"$TAGS"; then echo "::error::Tag $V already exists. Refusing."; exit 1; fi
+          # The full list, so a missing version is a plain "no" and any registry error stops the run.
+          # Read from outside pkg/, so the ref's own .npmrc can't point the token elsewhere.
+          (cd "$RUNNER_TEMP" && npm view @hirespace/hs-cache-manager versions --json) > "$RUNNER_TEMP/versions.json"
+          LATEST=$(node "$GITHUB_WORKSPACE/publisher/.github/scripts/publish-check.mjs" "$RUNNER_TEMP/versions.json" "$V")
+          npm version "$V" --no-git-tag-version --allow-same-version --ignore-scripts
+          {
+            echo "version=$V"
+            echo "sha=$SHA"
+            echo "latest=$LATEST"
+          } >> "$GITHUB_OUTPUT"
+          echo "Publishing @hirespace/hs-cache-manager@$V from $SHA (newest version: $LATEST)"
+
+      # No lifecycle script runs while a token is in the environment.
+      - name: Install
+        working-directory: pkg
+        run: npm ci --ignore-scripts
+
+      # `build` runs the tests and the lint first (prebuild), then tsup.
+      - working-directory: pkg
+        run: npm run build
+      - working-directory: pkg
+        run: test -f dist/index.cjs && test -f dist/index.mjs && test -f dist/index.d.ts
+
+      # --ignore-scripts: prepublishOnly would build again; the build above is the one that was tested.
+      - name: Pack
+        working-directory: pkg
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/dist"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/dist/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package
+          path: dist
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          registry-url: https://npm.pkg.github.com
+          scope: '@hirespace'
+
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          V: ${{ needs.build.outputs.version }}
+          LATEST: ${{ needs.build.outputs.latest }}
+        run: |
+          set -euo pipefail
+          # ./ keeps npm from reading "dist/<file>" as a GitHub owner/repo shorthand.
+          TGZ="./dist/hirespace-hs-cache-manager-$V.tgz"
+          test -f "$TGZ"
+          if [ "$LATEST" = true ]; then TAG=latest; else TAG=backport; fi
+          npm publish "$TGZ" --ignore-scripts --tag "$TAG"
+
+      - name: Read the version back
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          V: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          test "$(npm view "@hirespace/hs-cache-manager@$V" version)" = "$V"
+          npm view "@hirespace/hs-cache-manager@$V" dist.tarball dist.integrity
+
+  # A release made with GITHUB_TOKEN starts no other workflow, so this job posts to Slack itself.
+  release:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          V: ${{ needs.build.outputs.version }}
+          SHA: ${{ needs.build.outputs.sha }}
+          LATEST: ${{ needs.build.outputs.latest }}
+        run: |
+          set -euo pipefail
+          # Already there (a re-run of this job alone): keep it.
+          if ! gh release view "$V" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$V" --repo "$GITHUB_REPOSITORY" --target "$SHA" --generate-notes --latest="$LATEST"
+          fi
+          echo "url=$(gh release view "$V" --repo "$GITHUB_REPOSITORY" --json url --jq .url)" >> "$GITHUB_OUTPUT"
+
+      # The webhook is an organisation secret (as in the old release.yml); a Slack failure never fails a published release.
+      - name: Post the release to Slack
+        continue-on-error: true
+        uses: rtCamp/action-slack-notify@06cc13f74fa8d4d2296c09455d91e9453e4025f4 # v2
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_BADASS_INTERNET_PEEPS_WEBHOOK }}
+          SLACK_COLOR: success
+          SLACK_TITLE: "New release of `@hirespace/hs-cache-manager@${{ needs.build.outputs.version }}`"
+          SLACK_MESSAGE: "View release: ${{ steps.release.outputs.url }}"
