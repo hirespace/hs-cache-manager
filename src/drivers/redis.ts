@@ -15,6 +15,9 @@ export const COMMAND_DEADLINE_MS = 2_000;
 export default class RedisDriver<Client extends ReturnType<typeof createClient>> extends CacheDriver<Client> {
   private timer?: NodeJS.Timer;
 
+  /** The idle `QUIT` while it waits for its reply; cleared once it settles. */
+  private quitting?: Promise<unknown>;
+
   constructor(client: Client, config: Partial<Config> = {}) {
     super(client, config);
   }
@@ -135,6 +138,11 @@ export default class RedisDriver<Client extends ReturnType<typeof createClient>>
    * is already opening (node-redis throws "Socket already opened"), so that case waits for `ready`.
    */
   private async open(): Promise<void> {
+    // A quit in flight leaves the client ready but closed until its reply, and a command sent then
+    // rejects with `ClientClosedError`; opening again before it settles has the quit tear down the
+    // new socket (HS-21900). So wait for it, then open afresh.
+    if (this.quitting) await withinDeadline(this.quitting, 'waiting for the idle client to close', COMMAND_DEADLINE_MS);
+
     if (this.store.isReady) return;
 
     if (!this.store.isOpen) {
@@ -169,19 +177,20 @@ export default class RedisDriver<Client extends ReturnType<typeof createClient>>
     // A nested call (`get` runs `has`) arms this twice; an orphaned timer would quit a socket still in use.
     clearTimeout(this.timer);
     this.timer = setTimeout(() => {
-      if (this.store.isOpen) {
-        try {
-          // `quit` answers with a promise: a client closed under it rejects there rather than throwing,
-          // and a rejection nothing handles would end the process under Node's default.
-          void Promise.resolve(this.store.quit()).catch((e: unknown) => {
-            if (!(e instanceof ClientClosedError)) console.error('Cache could not quit the idle client', e);
-          });
-        } catch (e) {
-          if (e instanceof ClientClosedError) return;
+      if (!this.store.isOpen) return;
 
-          throw e;
-        }
-      }
+      // `quit` answers with a promise: a client closed under it rejects there rather than throwing,
+      // and a rejection nothing handles ends the process under Node's default (HS-21900: it took
+      // bookings.hirespace.com down twice on 2 Dec 2026).
+      const quitting = new Promise(resolve => { resolve(this.store.quit()); })
+        .catch((e: unknown) => {
+          if (!(e instanceof ClientClosedError)) console.error('Cache could not quit the idle client', e);
+        })
+        .finally(() => {
+          if (this.quitting === quitting) this.quitting = undefined;
+        });
+
+      this.quitting = quitting;
     }, 5e3);
   }
 }
