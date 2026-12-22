@@ -192,6 +192,9 @@ describe('RedisDriver', () => {
 
       // @ts-ignore
       const spyIsOpen = jest.spyOn(driver.store, 'isOpen', 'get').mockReturnValue(false);
+      // A client whose `connect()` resolved is ready, and only a ready client is quit (HS-23756).
+      // @ts-ignore
+      jest.spyOn(driver.store, 'isReady', 'get').mockImplementation(() => spyIsOpen());
 
       // @ts-ignore
       const spyConnect = jest.spyOn(driver.store, 'connect').mockImplementation(async () => {

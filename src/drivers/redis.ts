@@ -141,7 +141,7 @@ export default class RedisDriver<Client extends ReturnType<typeof createClient>>
     // A quit in flight leaves the client ready but closed until its reply, and a command sent then
     // rejects with `ClientClosedError`; opening again before it settles has the quit tear down the
     // new socket (HS-21900). So wait for it, then open afresh.
-    if (this.quitting) await withinDeadline(this.quitting, 'waiting for the idle client to close', COMMAND_DEADLINE_MS);
+    if (this.quitting) await this.untilQuit(this.quitting);
 
     if (this.store.isReady) return;
 
@@ -173,11 +173,49 @@ export default class RedisDriver<Client extends ReturnType<typeof createClient>>
     }
   }
 
+  /**
+   * Wait for an idle quit in flight, within the deadline. A quit that passes it is dropped with a forced
+   * disconnect, so the next call opens a fresh client (HS-23756).
+   *
+   * A quit can wait for ever: node-redis marks the client closed the moment `QUIT` is sent, which also ends
+   * its reconnect loop, so a `QUIT` queued on a client that never reconnects is never sent. Without this,
+   * every later call waited for it and timed out until the process restarted.
+   */
+  private async untilQuit(quitting: Promise<unknown>): Promise<void> {
+    try {
+      await withinDeadline(quitting, 'waiting for the idle client to close', COMMAND_DEADLINE_MS);
+    } catch (error) {
+      if (this.quitting === quitting) this.quitting = undefined;
+      await this.forceDisconnect();
+      throw error;
+    }
+  }
+
+  /**
+   * Close the client at once. `disconnect` rejects every command still queued (a stuck `QUIT` among them)
+   * before it closes the socket, and then throws `ClientClosedError` on a client already marked closed,
+   * which is expected here.
+   */
+  private async forceDisconnect(): Promise<void> {
+    try {
+      await this.store.disconnect();
+    } catch (error) {
+      if (!(error instanceof ClientClosedError)) console.error('Cache could not disconnect the client', error);
+    }
+  }
+
   private initDisconnect() {
     // A nested call (`get` runs `has`) arms this twice; an orphaned timer would quit a socket still in use.
     clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       if (!this.store.isOpen) return;
+
+      // Open but not ready is a client still connecting or reconnecting. Quitting it would end node-redis's
+      // reconnect loop with the `QUIT` still queued, a quit that never settles (HS-23756), so close it now.
+      if (!this.store.isReady) {
+        void this.forceDisconnect();
+        return;
+      }
 
       // `quit` answers with a promise: a client closed under it rejects there rather than throwing,
       // and a rejection nothing handles ends the process under Node's default (HS-21900: it took
