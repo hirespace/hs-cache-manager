@@ -192,7 +192,7 @@ describe('RedisDriver', () => {
 
       // @ts-ignore
       const spyIsOpen = jest.spyOn(driver.store, 'isOpen', 'get').mockReturnValue(false);
-      // A client whose `connect()` resolved is ready, and only a ready client is quit (HS-23756).
+      // A client whose `connect()` resolved is ready, and only a ready client is closed when idle (HS-23756).
       // @ts-ignore
       jest.spyOn(driver.store, 'isReady', 'get').mockImplementation(() => spyIsOpen());
 
@@ -420,40 +420,56 @@ describe('RedisDriver, against a Redis that does not answer', () => {
   });
 
   /*
-   * HS-23756. node-redis can leave a client open but never ready (its reconnect loop ends at the first
-   * error when nothing listens for `error`). One that is not ready by the deadline is closed, so the
-   * next call opens a fresh client rather than waiting on the dead one for ever.
+   * HS-23756. With nothing listening for `error`, node-redis ends its reconnect loop at the first error and
+   * leaves the client open but never ready. The driver listens, so node-redis goes on reconnecting, and it
+   * reports the first error of an outage rather than every retry.
    */
-  test('closes a client that does not become ready by the deadline, and the next call opens afresh', async () => {
-    const { client, driver, state, connect, exists, disconnect, COMMAND_DEADLINE_MS, CacheTimeoutError } = await setup({ isOpen: true, isReady: false });
-    exists.mockResolvedValue(1);
-    connect.mockImplementation(async () => {
-      state.isOpen = true;
-      state.isReady = true;
-    });
+  test('listens for client errors, so node-redis goes on reconnecting, and reports each outage once', async () => {
+    const { client } = await setup({ isOpen: true, isReady: false });
+    const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    expect(() => client.emit('error', new Error('Connection timeout'))).not.toThrow();
+    client.emit('error', new Error('Connection timeout'));
+    expect(logged).toHaveBeenCalledTimes(1);
+
+    client.emit('ready');
+    client.emit('error', new Error('Socket closed unexpectedly'));
+    expect(logged).toHaveBeenCalledTimes(2);
+  });
+
+  /*
+   * HS-23756. A client still connecting is left to finish: closing it mid-handshake could leave a socket
+   * node-redis no longer tracks, closed but ready. The idle close waits for it to become ready.
+   */
+  test('leaves an idle client that is still connecting, and closes it once it is ready', async () => {
+    const { driver, state, disconnect, COMMAND_DEADLINE_MS, CacheTimeoutError } = await setup({ isOpen: true, isReady: false });
 
     const waiting = driver.has('foo');
     await settle();
     jest.advanceTimersByTime(COMMAND_DEADLINE_MS);
     await expect(waiting).rejects.toBeInstanceOf(CacheTimeoutError);
-    expect(disconnect).toHaveBeenCalledTimes(1);
 
-    await expect(driver.has('foo')).resolves.toBe(true);
-    expect(connect).toHaveBeenCalledTimes(1);
-    expect(client.quit).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(5_000);
+    expect(disconnect).not.toHaveBeenCalled();
+
+    state.isReady = true;
+    jest.advanceTimersByTime(5_000);
+    expect(disconnect).toHaveBeenCalledTimes(1);
   });
 
   /*
    * HS-23756: a QUIT that Redis never answered left node-redis marked closed but still ready, and every
-   * later call failed until the process restarted. The idle close never sends QUIT.
+   * later call failed until the process restarted. The idle close of a ready client is a disconnect.
    */
-  test('never sends QUIT to close an idle client, ready or not', async () => {
-    const ready = await setup({ isOpen: true, isReady: true });
-    ready.exists.mockResolvedValue(1);
-    await ready.driver.has('foo');
+  test('closes an idle ready client with disconnect, never QUIT', async () => {
+    const { client, driver, exists, disconnect } = await setup({ isOpen: true, isReady: true });
+    exists.mockResolvedValue(1);
+
+    await driver.has('foo');
     jest.advanceTimersByTime(5_000);
-    expect(ready.client.quit).not.toHaveBeenCalled();
-    expect(ready.disconnect).toHaveBeenCalledTimes(1);
+
+    expect(client.quit).not.toHaveBeenCalled();
+    expect(disconnect).toHaveBeenCalledTimes(1);
   });
 
   /* `get` runs `has` inside its own connect: two arms must leave one timer, not an orphan. */
