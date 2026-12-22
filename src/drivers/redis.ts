@@ -15,8 +15,23 @@ export const COMMAND_DEADLINE_MS = 2_000;
 export default class RedisDriver<Client extends ReturnType<typeof createClient>> extends CacheDriver<Client> {
   private timer?: NodeJS.Timer;
 
+  /** Whether the current outage's first client error has been reported; reset when the client is ready. */
+  private failing = false;
+
+  /**
+   * Listen for client errors (HS-23756). With no listener, node-redis's `error` event throws inside its
+   * reconnect loop and ends it, leaving the client open but never ready until the process restarts. With
+   * one, node-redis goes on reconnecting. Callers meanwhile see each failure as a `CacheTimeoutError`, so
+   * only the first error of an outage is reported.
+   */
   constructor(client: Client, config: Partial<Config> = {}) {
     super(client, config);
+
+    client.on('error', (error: unknown) => {
+      if (!this.failing) console.error('Cache client error; reconnecting', error);
+      this.failing = true;
+    });
+    client.on('ready', () => { this.failing = false; });
   }
 
   public async decrement(key: string, count = 1): Promise<number> {
@@ -146,10 +161,6 @@ export default class RedisDriver<Client extends ReturnType<typeof createClient>>
   /**
    * Wait for a client that is already opening to become ready.
    *
-   * A client that is not ready by the deadline is disconnected, so the next call opens a fresh one
-   * (HS-23756). node-redis can leave a client open but never ready: its reconnect loop ends at the
-   * first error when nothing listens for `error`, and then nothing would ever open it again.
-   *
    * The listener is removed however the wait ends: one left behind by every request that timed out
    * would pile up on a client that never opens, and Node warns past ten.
    */
@@ -162,17 +173,18 @@ export default class RedisDriver<Client extends ReturnType<typeof createClient>>
 
     try {
       await withinDeadline(ready, 'waiting for the client to finish opening', COMMAND_DEADLINE_MS);
-    } catch (error) {
-      await this.disconnect();
-      throw error;
     } finally {
       this.store.off('ready', onReady);
     }
   }
 
   /**
-   * Close the client at once: reject what is still queued, destroy the socket, and mark it neither
-   * open nor ready, so the next call opens afresh. A closed client has nothing to close.
+   * Close an idle client at once: reject what is still queued, destroy the socket, and mark it neither
+   * open nor ready, so the next call opens afresh.
+   *
+   * Only a ready client is closed. One still connecting is left to finish, and checked again at the next
+   * idle tick: node-redis does not track a socket it is still creating, so a disconnect then could leave
+   * that socket, once connected, closed but ready, with every command refused (HS-23756).
    *
    * The idle close is a disconnect, not a `QUIT` (HS-23756). node-redis marks a quitting client
    * closed the moment `QUIT` is queued, but tears it down only on the reply, so a `QUIT` that is
@@ -185,6 +197,11 @@ export default class RedisDriver<Client extends ReturnType<typeof createClient>>
    */
   private async disconnect(): Promise<void> {
     if (!this.store.isOpen) return;
+
+    if (!this.store.isReady) {
+      this.initDisconnect();
+      return;
+    }
 
     try {
       await this.store.disconnect();

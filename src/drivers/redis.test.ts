@@ -286,6 +286,8 @@ describe('RedisDriver, against a Redis that does not answer', () => {
     const { client, driver, state, connect, exists } = await setup({ isOpen: true, isReady: false });
     exists.mockResolvedValue(0);
 
+    // The driver's own `ready` listener stays; each wait must remove the one it adds.
+    const listening = client.listenerCount('ready');
     const outcome = driver.has('foo');
     await settle();
     expect(exists).not.toHaveBeenCalled();
@@ -295,19 +297,21 @@ describe('RedisDriver, against a Redis that does not answer', () => {
 
     await expect(outcome).resolves.toBe(false);
     expect(connect).not.toHaveBeenCalled();
-    expect(client.listenerCount('ready')).toBe(0);
+    expect(client.listenerCount('ready')).toBe(listening);
   });
 
   test('gives a client that never finishes connecting up at the deadline, and stops listening for it', async () => {
     const { client, driver, exists, COMMAND_DEADLINE_MS, CacheTimeoutError } = await setup({ isOpen: true, isReady: false });
 
+    // The driver's own `ready` listener stays; each wait must remove the one it adds.
+    const listening = client.listenerCount('ready');
     const outcome = driver.has('foo');
     await settle();
     jest.advanceTimersByTime(COMMAND_DEADLINE_MS);
 
     await expect(outcome).rejects.toBeInstanceOf(CacheTimeoutError);
     expect(exists).not.toHaveBeenCalled();
-    expect(client.listenerCount('ready')).toBe(0);
+    expect(client.listenerCount('ready')).toBe(listening);
   });
 
   test('gives a handshake that never completes up at the deadline', async () => {
