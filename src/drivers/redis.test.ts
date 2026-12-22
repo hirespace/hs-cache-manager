@@ -255,8 +255,12 @@ describe('RedisDriver, against a Redis that does not answer', () => {
     const connect = jest.spyOn(client, 'connect');
     const exists = jest.spyOn(client, 'exists');
     jest.spyOn(client, 'quit').mockImplementation(async () => 'OK');
+    const disconnect = jest.spyOn(client, 'disconnect').mockImplementation(async () => {
+      state.isOpen = false;
+      state.isReady = false;
+    });
 
-    return { client, driver, state, connect, exists, COMMAND_DEADLINE_MS, CacheTimeoutError };
+    return { client, driver, state, connect, exists, disconnect, COMMAND_DEADLINE_MS, CacheTimeoutError };
   };
 
   beforeEach(() => jest.useFakeTimers());
@@ -427,6 +431,62 @@ describe('RedisDriver, against a Redis that does not answer', () => {
     quitDone.resolve?.();
 
     await expect(outcome).resolves.toBe(true);
+    expect(connect).toHaveBeenCalledTimes(1);
+  });
+
+  /*
+   * HS-23756. Quitting a client that is open but not ready (reconnecting after a dropped socket) marks it
+   * closed, which ends node-redis's reconnect loop, and leaves `QUIT` in the offline queue for ever. So an
+   * idle client that is not ready is disconnected at once instead.
+   */
+  test('disconnects, rather than quits, an idle client that is open but not ready', async () => {
+    const { client, driver, disconnect, COMMAND_DEADLINE_MS, CacheTimeoutError } = await setup({ isOpen: true, isReady: false });
+
+    const outcome = driver.has('foo');
+    await settle();
+    jest.advanceTimersByTime(COMMAND_DEADLINE_MS);
+    await expect(outcome).rejects.toBeInstanceOf(CacheTimeoutError);
+
+    jest.advanceTimersByTime(5_000);
+    expect(client.quit).not.toHaveBeenCalled();
+    expect(disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  /*
+   * HS-23756: a quit that never settled made every later call wait for it and time out, until the process
+   * restarted (Booking System, 22 Dec 2026, 14:12 to 15:38). A quit past its deadline is dropped with a
+   * forced disconnect, and the next call opens a fresh client.
+   */
+  test('drops a quit that never settles, and the next call opens a fresh client', async () => {
+    const { ClientClosedError } = await import('redis');
+    const { client, driver, state, connect, exists, disconnect, COMMAND_DEADLINE_MS, CacheTimeoutError } = await setup({ isOpen: true, isReady: true });
+    jest.spyOn(client, 'quit').mockImplementation(() => {
+      state.isOpen = false;
+      return never<string>();
+    });
+    disconnect.mockImplementation(async () => {
+      state.isReady = false;
+      if (!state.isOpen) throw new ClientClosedError();
+    });
+    exists.mockResolvedValue(1);
+    connect.mockImplementation(async () => {
+      state.isOpen = true;
+      state.isReady = true;
+    });
+
+    await expect(driver.has('foo')).resolves.toBe(true);
+    jest.advanceTimersByTime(5_000);
+    expect(client.quit).toHaveBeenCalledTimes(1);
+
+    const waiting = driver.has('foo');
+    await settle();
+    jest.advanceTimersByTime(COMMAND_DEADLINE_MS);
+    await expect(waiting).rejects.toBeInstanceOf(CacheTimeoutError);
+    expect(disconnect).toHaveBeenCalledTimes(1);
+
+    const next = driver.has('foo');
+    await settle();
+    await expect(next).resolves.toBe(true);
     expect(connect).toHaveBeenCalledTimes(1);
   });
 
