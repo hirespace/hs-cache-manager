@@ -476,6 +476,17 @@ describe('RedisDriver, against a Redis that does not answer', () => {
     expect(disconnect).toHaveBeenCalledTimes(1);
   });
 
+  /* The idle timer must not keep a script, job or serverless process alive after its work is done. */
+  test('arms an idle timer that does not hold the process open', async () => {
+    const { driver, exists } = await setup({ isOpen: true, isReady: true });
+    exists.mockResolvedValue(1);
+
+    await driver.has('foo');
+
+    // @ts-ignore the timer is private
+    expect(driver.timer.hasRef()).toBe(false);
+  });
+
   /* `get` runs `has` inside its own connect: two arms must leave one timer, not an orphan. */
   test('leaves a single idle timer after a nested read', async () => {
     const { client, driver } = await setup({ isOpen: true, isReady: true });
