@@ -122,7 +122,8 @@ export default class RedisDriver<Client extends ReturnType<typeof createClient>>
    *
    * The idle disconnect is armed however the call ends, including an open or a command that timed
    * out or failed, so neither leaves an idle connection, which nothing would otherwise close, holding
-   * the process open.
+   * the process open. While Redis is unreachable, node-redis's own reconnect loop still holds it open;
+   * a short-lived process that must exit then should disconnect its client itself.
    */
   private async connect<T>(callback: () => T): Promise<T> {
     clearTimeout(this.timer);
@@ -179,21 +180,9 @@ export default class RedisDriver<Client extends ReturnType<typeof createClient>>
   }
 
   /**
-   * Close an idle client at once: reject what is still queued, destroy the socket, and mark it neither
-   * open nor ready, so the next call opens afresh.
-   *
-   * Only a ready client is closed. One still connecting is left to finish, and checked again at the next
-   * idle tick: node-redis does not track a socket it is still creating, so a disconnect then could leave
-   * that socket, once connected, closed but ready, with every command refused (HS-23756).
-   *
-   * The idle close is a disconnect, not a `QUIT` (HS-23756). node-redis marks a quitting client
-   * closed the moment `QUIT` is queued, but tears it down only on the reply, so a `QUIT` that is
-   * never answered, or never sent because the client was reconnecting, left the cache waiting for
-   * it until the process restarted: Booking System, 22 Dec 2026, 14:12 to 15:38. Commands still
-   * queued at the idle close had all passed their deadline, so nobody is waiting for them.
-   *
-   * `disconnect` answers with a promise, and a rejection nothing handles ends the process under
-   * Node's default (HS-21900), so it is caught and reported.
+   * Close an idle client with `disconnect`, never `QUIT`: an unanswered `QUIT` leaves node-redis closed
+   * but ready, refusing every command (HS-23756). Only a ready client is closed; one still connecting is
+   * re-checked at the next tick, since node-redis cannot close a socket it is still creating.
    */
   private async disconnect(): Promise<void> {
     if (!this.store.isOpen) return;
@@ -214,5 +203,7 @@ export default class RedisDriver<Client extends ReturnType<typeof createClient>>
     // A nested call (`get` runs `has`) arms this twice; an orphaned timer would close a socket still in use.
     clearTimeout(this.timer);
     this.timer = setTimeout(() => { void this.disconnect(); }, 5e3);
+    // The idle close is housekeeping: it must not keep a finished script or job alive.
+    this.timer.unref();
   }
 }
