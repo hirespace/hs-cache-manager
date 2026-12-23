@@ -15,11 +15,23 @@ export const COMMAND_DEADLINE_MS = 2_000;
 export default class RedisDriver<Client extends ReturnType<typeof createClient>> extends CacheDriver<Client> {
   private timer?: NodeJS.Timer;
 
-  /** The idle `QUIT` while it waits for its reply; cleared once it settles. */
-  private quitting?: Promise<unknown>;
+  /** Whether the current outage's first client error has been reported; reset when the client is ready. */
+  private failing = false;
 
+  /**
+   * Listen for client errors (HS-23756). With no listener, node-redis's `error` event throws inside its
+   * reconnect loop and ends it, leaving the client open but never ready until the process restarts. With
+   * one, node-redis goes on reconnecting. Callers meanwhile see each failure as a `CacheTimeoutError`, so
+   * only the first error of an outage is reported.
+   */
   constructor(client: Client, config: Partial<Config> = {}) {
     super(client, config);
+
+    client.on('error', (error: unknown) => {
+      if (!this.failing) console.error('Cache client error; reconnecting', error);
+      this.failing = true;
+    });
+    client.on('ready', () => { this.failing = false; });
   }
 
   public async decrement(key: string, count = 1): Promise<number> {
@@ -110,9 +122,8 @@ export default class RedisDriver<Client extends ReturnType<typeof createClient>>
    *
    * The idle disconnect is armed however the call ends, including an open or a command that timed
    * out or failed, so neither leaves an idle connection, which nothing would otherwise close, holding
-   * the process open. An open abandoned at its deadline may still complete afterwards; if it is still
-   * connecting when the timer fires, node-redis queues the `QUIT` and sends it once connected. It
-   * sends `QUIT` after the commands already queued, so an abandoned command still finishes first.
+   * the process open. While Redis is unreachable, node-redis's own reconnect loop still holds it open;
+   * a short-lived process that must exit then should disconnect its client itself.
    */
   private async connect<T>(callback: () => T): Promise<T> {
     clearTimeout(this.timer);
@@ -138,11 +149,6 @@ export default class RedisDriver<Client extends ReturnType<typeof createClient>>
    * is already opening (node-redis throws "Socket already opened"), so that case waits for `ready`.
    */
   private async open(): Promise<void> {
-    // A quit in flight leaves the client ready but closed until its reply, and a command sent then
-    // rejects with `ClientClosedError`; opening again before it settles has the quit tear down the
-    // new socket (HS-21900). So wait for it, then open afresh.
-    if (this.quitting) await withinDeadline(this.quitting, 'waiting for the idle client to close', COMMAND_DEADLINE_MS);
-
     if (this.store.isReady) return;
 
     if (!this.store.isOpen) {
@@ -173,24 +179,31 @@ export default class RedisDriver<Client extends ReturnType<typeof createClient>>
     }
   }
 
+  /**
+   * Close an idle client with `disconnect`, never `QUIT`: an unanswered `QUIT` leaves node-redis closed
+   * but ready, refusing every command (HS-23756). Only a ready client is closed; one still connecting is
+   * re-checked at the next tick, since node-redis cannot close a socket it is still creating.
+   */
+  private async disconnect(): Promise<void> {
+    if (!this.store.isOpen) return;
+
+    if (!this.store.isReady) {
+      this.initDisconnect();
+      return;
+    }
+
+    try {
+      await this.store.disconnect();
+    } catch (error) {
+      if (!(error instanceof ClientClosedError)) console.error('Cache could not close the client', error);
+    }
+  }
+
   private initDisconnect() {
-    // A nested call (`get` runs `has`) arms this twice; an orphaned timer would quit a socket still in use.
+    // A nested call (`get` runs `has`) arms this twice; an orphaned timer would close a socket still in use.
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => {
-      if (!this.store.isOpen) return;
-
-      // `quit` answers with a promise: a client closed under it rejects there rather than throwing,
-      // and a rejection nothing handles ends the process under Node's default (HS-21900: it took
-      // bookings.hirespace.com down twice on 2 Dec 2026).
-      const quitting = new Promise(resolve => { resolve(this.store.quit()); })
-        .catch((e: unknown) => {
-          if (!(e instanceof ClientClosedError)) console.error('Cache could not quit the idle client', e);
-        })
-        .finally(() => {
-          if (this.quitting === quitting) this.quitting = undefined;
-        });
-
-      this.quitting = quitting;
-    }, 5e3);
+    this.timer = setTimeout(() => { void this.disconnect(); }, 5e3);
+    // The idle close is housekeeping: it must not keep a finished script or job alive.
+    this.timer.unref();
   }
 }

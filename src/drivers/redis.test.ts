@@ -192,6 +192,9 @@ describe('RedisDriver', () => {
 
       // @ts-ignore
       const spyIsOpen = jest.spyOn(driver.store, 'isOpen', 'get').mockReturnValue(false);
+      // A client whose `connect()` resolved is ready, and only a ready client is closed when idle (HS-23756).
+      // @ts-ignore
+      jest.spyOn(driver.store, 'isReady', 'get').mockImplementation(() => spyIsOpen());
 
       // @ts-ignore
       const spyConnect = jest.spyOn(driver.store, 'connect').mockImplementation(async () => {
@@ -200,10 +203,9 @@ describe('RedisDriver', () => {
         // driver.store.isOpen = true;
       });
       // @ts-ignore
-      const spyQuit = jest.spyOn(driver.store, 'quit').mockImplementation(async () => {
+      const spyDisconnect = jest.spyOn(driver.store, 'disconnect').mockImplementation(async () => {
         // @ts-ignore
         spyIsOpen.mockReset().mockReturnValue(false);
-        // driver.store.isOpen = false;
       });
 
       const callback = jest.fn().mockResolvedValue('foo');
@@ -219,13 +221,13 @@ describe('RedisDriver', () => {
       // Fast forward time to ensure all set timeouts are executed
       jest.advanceTimersByTime(60_000); // Advance time by a minute
 
-      expect(spyQuit).toHaveBeenCalled();
+      expect(spyDisconnect).toHaveBeenCalled();
       // @ts-ignore
       expect(driver.store.isOpen).toBe(false);
 
       jest.useRealTimers();
       spyConnect.mockRestore();
-      spyQuit.mockRestore();
+      spyDisconnect.mockRestore();
     });
   });
 });
@@ -255,8 +257,15 @@ describe('RedisDriver, against a Redis that does not answer', () => {
     const connect = jest.spyOn(client, 'connect');
     const exists = jest.spyOn(client, 'exists');
     jest.spyOn(client, 'quit').mockImplementation(async () => 'OK');
+    // As node-redis: a closed client refuses to disconnect; an open one is torn down at once.
+    const { ClientClosedError } = await import('redis');
+    const disconnect = jest.spyOn(client, 'disconnect').mockImplementation(async () => {
+      if (!state.isOpen) throw new ClientClosedError();
+      state.isOpen = false;
+      state.isReady = false;
+    });
 
-    return { client, driver, state, connect, exists, COMMAND_DEADLINE_MS, CacheTimeoutError };
+    return { client, driver, state, connect, exists, disconnect, COMMAND_DEADLINE_MS, CacheTimeoutError };
   };
 
   beforeEach(() => jest.useFakeTimers());
@@ -277,6 +286,8 @@ describe('RedisDriver, against a Redis that does not answer', () => {
     const { client, driver, state, connect, exists } = await setup({ isOpen: true, isReady: false });
     exists.mockResolvedValue(0);
 
+    // The driver's own `ready` listener stays; each wait must remove the one it adds.
+    const listening = client.listenerCount('ready');
     const outcome = driver.has('foo');
     await settle();
     expect(exists).not.toHaveBeenCalled();
@@ -286,19 +297,21 @@ describe('RedisDriver, against a Redis that does not answer', () => {
 
     await expect(outcome).resolves.toBe(false);
     expect(connect).not.toHaveBeenCalled();
-    expect(client.listenerCount('ready')).toBe(0);
+    expect(client.listenerCount('ready')).toBe(listening);
   });
 
   test('gives a client that never finishes connecting up at the deadline, and stops listening for it', async () => {
     const { client, driver, exists, COMMAND_DEADLINE_MS, CacheTimeoutError } = await setup({ isOpen: true, isReady: false });
 
+    // The driver's own `ready` listener stays; each wait must remove the one it adds.
+    const listening = client.listenerCount('ready');
     const outcome = driver.has('foo');
     await settle();
     jest.advanceTimersByTime(COMMAND_DEADLINE_MS);
 
     await expect(outcome).rejects.toBeInstanceOf(CacheTimeoutError);
     expect(exists).not.toHaveBeenCalled();
-    expect(client.listenerCount('ready')).toBe(0);
+    expect(client.listenerCount('ready')).toBe(listening);
   });
 
   test('gives a handshake that never completes up at the deadline', async () => {
@@ -341,8 +354,8 @@ describe('RedisDriver, against a Redis that does not answer', () => {
   });
 
   /* Otherwise a command that timed out leaves an idle connection nothing ever closes. */
-  test('still quits the idle client after a command that timed out', async () => {
-    const { client, driver, COMMAND_DEADLINE_MS, CacheTimeoutError } = await setup({ isOpen: true, isReady: true });
+  test('still closes the idle client after a command that timed out', async () => {
+    const { client, driver, disconnect, COMMAND_DEADLINE_MS, CacheTimeoutError } = await setup({ isOpen: true, isReady: true });
     jest.spyOn(client, 'exists').mockImplementation(never);
 
     const outcome = driver.has('foo');
@@ -351,12 +364,13 @@ describe('RedisDriver, against a Redis that does not answer', () => {
     await expect(outcome).rejects.toBeInstanceOf(CacheTimeoutError);
 
     jest.advanceTimersByTime(5_000);
-    expect(client.quit).toHaveBeenCalledTimes(1);
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    expect(client.quit).not.toHaveBeenCalled();
   });
 
-  /* An open abandoned at its deadline may still finish: the connection it leaves must still be quit. */
-  test('still quits a client whose open finished after the deadline', async () => {
-    const { client, driver, state, connect, COMMAND_DEADLINE_MS, CacheTimeoutError } = await setup({ isOpen: false, isReady: false });
+  /* An open abandoned at its deadline may still finish: the connection it leaves must still be closed. */
+  test('still closes a client whose open finished after the deadline', async () => {
+    const { driver, state, connect, disconnect, COMMAND_DEADLINE_MS, CacheTimeoutError } = await setup({ isOpen: false, isReady: false });
     connect.mockImplementation(() => new Promise<void>(resolve => {
       setTimeout(() => {
         state.isOpen = true;
@@ -371,46 +385,30 @@ describe('RedisDriver, against a Redis that does not answer', () => {
     await expect(outcome).rejects.toBeInstanceOf(CacheTimeoutError);
 
     jest.advanceTimersByTime(5_000);
-    expect(client.quit).toHaveBeenCalledTimes(1);
+    expect(disconnect).toHaveBeenCalledTimes(1);
   });
 
-  test('reports a quit that fails rather than leaving its rejection unhandled', async () => {
-    const { client, driver, exists } = await setup({ isOpen: true, isReady: true });
+  test('reports a close that fails rather than leaving its rejection unhandled', async () => {
+    const { driver, exists, disconnect } = await setup({ isOpen: true, isReady: true });
     exists.mockResolvedValue(1);
-    const failure = new Error('ERR quit refused');
-    jest.spyOn(client, 'quit').mockRejectedValue(failure);
+    const failure = new Error('ERR close refused');
+    disconnect.mockRejectedValue(failure);
     const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
 
     await driver.has('foo');
     jest.advanceTimersByTime(5_000);
     await settle();
 
-    expect(logged).toHaveBeenCalledWith('Cache could not quit the idle client', failure);
+    expect(logged).toHaveBeenCalledWith('Cache could not close the client', failure);
   });
 
   /*
-   * HS-21900. node-redis marks the client closed (`isOpen` false) the moment `QUIT` is sent but stays
-   * `isReady` until the reply, and rejects any command sent in between with `ClientClosedError`. A
-   * call arriving in that window must wait for the quit and open a fresh connection, not use the
-   * closing one.
+   * HS-21900 and HS-23756. The idle close is immediate, so a call after it never meets a client that is
+   * closing: it opens a fresh one.
    */
-  test('waits for an idle quit in flight, then opens again, rather than using the closing client', async () => {
-    const { ClientClosedError } = await import('redis');
-    const { client, driver, state, connect, exists } = await setup({ isOpen: true, isReady: true });
-    const quitDone: { resolve?: () => void } = {};
-    jest.spyOn(client, 'quit').mockImplementation(() => {
-      state.isOpen = false;
-      return new Promise<string>(resolve => {
-        quitDone.resolve = () => {
-          state.isReady = false;
-          resolve('OK');
-        };
-      });
-    });
-    exists.mockImplementation(async () => {
-      if (!state.isOpen) throw new ClientClosedError();
-      return 1;
-    });
+  test('closes the idle client at once, and the next call opens a fresh one', async () => {
+    const { client, driver, state, connect, exists, disconnect } = await setup({ isOpen: true, isReady: true });
+    exists.mockResolvedValue(1);
     connect.mockImplementation(async () => {
       state.isOpen = true;
       state.isReady = true;
@@ -418,16 +416,75 @@ describe('RedisDriver, against a Redis that does not answer', () => {
 
     await expect(driver.has('foo')).resolves.toBe(true);
     jest.advanceTimersByTime(5_000);
-    expect(client.quit).toHaveBeenCalledTimes(1);
+    expect(disconnect).toHaveBeenCalledTimes(1);
 
-    const outcome = driver.has('foo');
-    await settle();
-    expect(connect).not.toHaveBeenCalled();
-
-    quitDone.resolve?.();
-
-    await expect(outcome).resolves.toBe(true);
+    await expect(driver.has('foo')).resolves.toBe(true);
     expect(connect).toHaveBeenCalledTimes(1);
+    expect(client.quit).not.toHaveBeenCalled();
+  });
+
+  /*
+   * HS-23756. With nothing listening for `error`, node-redis ends its reconnect loop at the first error and
+   * leaves the client open but never ready. The driver listens, so node-redis goes on reconnecting, and it
+   * reports the first error of an outage rather than every retry.
+   */
+  test('listens for client errors, so node-redis goes on reconnecting, and reports each outage once', async () => {
+    const { client } = await setup({ isOpen: true, isReady: false });
+    const logged = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    expect(() => client.emit('error', new Error('Connection timeout'))).not.toThrow();
+    client.emit('error', new Error('Connection timeout'));
+    expect(logged).toHaveBeenCalledTimes(1);
+
+    client.emit('ready');
+    client.emit('error', new Error('Socket closed unexpectedly'));
+    expect(logged).toHaveBeenCalledTimes(2);
+  });
+
+  /*
+   * HS-23756. A client still connecting is left to finish: closing it mid-handshake could leave a socket
+   * node-redis no longer tracks, closed but ready. The idle close waits for it to become ready.
+   */
+  test('leaves an idle client that is still connecting, and closes it once it is ready', async () => {
+    const { driver, state, disconnect, COMMAND_DEADLINE_MS, CacheTimeoutError } = await setup({ isOpen: true, isReady: false });
+
+    const waiting = driver.has('foo');
+    await settle();
+    jest.advanceTimersByTime(COMMAND_DEADLINE_MS);
+    await expect(waiting).rejects.toBeInstanceOf(CacheTimeoutError);
+
+    jest.advanceTimersByTime(5_000);
+    expect(disconnect).not.toHaveBeenCalled();
+
+    state.isReady = true;
+    jest.advanceTimersByTime(5_000);
+    expect(disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  /*
+   * HS-23756: a QUIT that Redis never answered left node-redis marked closed but still ready, and every
+   * later call failed until the process restarted. The idle close of a ready client is a disconnect.
+   */
+  test('closes an idle ready client with disconnect, never QUIT', async () => {
+    const { client, driver, exists, disconnect } = await setup({ isOpen: true, isReady: true });
+    exists.mockResolvedValue(1);
+
+    await driver.has('foo');
+    jest.advanceTimersByTime(5_000);
+
+    expect(client.quit).not.toHaveBeenCalled();
+    expect(disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  /* The idle timer must not keep a script, job or serverless process alive after its work is done. */
+  test('arms an idle timer that does not hold the process open', async () => {
+    const { driver, exists } = await setup({ isOpen: true, isReady: true });
+    exists.mockResolvedValue(1);
+
+    await driver.has('foo');
+
+    // @ts-ignore the timer is private
+    expect(driver.timer.hasRef()).toBe(false);
   });
 
   /* `get` runs `has` inside its own connect: two arms must leave one timer, not an orphan. */
